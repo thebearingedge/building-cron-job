@@ -26,6 +26,7 @@ import (
 	"github.com/robfig/cron"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -141,7 +142,7 @@ func getNextSchedule(cronJob *my_batchv1.CronJob, now time.Time) (lastMissed tim
 //
 // For more details, check Reconcile and its Result here:
 // - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/reconcile
-func (r *CronJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *CronJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, err error) {
 	log := logf.FromContext(ctx)
 
 	var cronJob my_batchv1.CronJob
@@ -157,6 +158,19 @@ func (r *CronJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 
+	original := cronJob.DeepCopy()
+	defer func() {
+		if equality.Semantic.DeepEqual(original.Status, cronJob.Status) {
+			return
+		}
+		if patchErr := r.Status().Patch(ctx, &cronJob, client.MergeFrom(original)); patchErr != nil {
+			log.Error(patchErr, "unable to patch CronJob status")
+			if err == nil {
+				err = patchErr
+			}
+		}
+	}()
+
 	// Initialize status conditions if not yet present
 	if len(cronJob.Status.Conditions) == 0 {
 		meta.SetStatusCondition(&cronJob.Status.Conditions, metav1.Condition{
@@ -170,21 +184,11 @@ func (r *CronJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			log.Error(err, "Failed to update CronJob status")
 			return ctrl.Result{}, err
 		}
-
-		if err := r.Get(ctx, req.NamespacedName, &cronJob); err != nil {
-			log.Error(err, "Failed to re-fetch CronJob")
-			return ctrl.Result{}, err
-		}
 	}
 
 	var jobs batchv1.JobList
 	if listErr := r.List(ctx, &jobs, client.InNamespace(req.Namespace), client.MatchingFields{jobOwnerKey: req.Name}); listErr != nil {
 		log.Error(listErr, "unable to list child Jobs")
-
-		if refetchErr := r.Get(ctx, req.NamespacedName, &cronJob); refetchErr != nil {
-			log.Error(refetchErr, "Failed to re-fetch CronJob")
-			return ctrl.Result{}, refetchErr
-		}
 
 		// Update status condition to reflect the error
 		meta.SetStatusCondition(&cronJob.Status.Conditions, metav1.Condition{
@@ -277,7 +281,7 @@ func (r *CronJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		meta.SetStatusCondition(&cronJob.Status.Conditions, metav1.Condition{
 			Type:    cronJobTypeProgressing,
 			Status:  metav1.ConditionTrue,
-			Reason:  "JobsActve",
+			Reason:  "JobsActive",
 			Message: fmt.Sprintf("%d job(s) are currently active", len(activeJobs)),
 		})
 		meta.SetStatusCondition(&cronJob.Status.Conditions, metav1.Condition{
@@ -299,11 +303,6 @@ func (r *CronJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			Reason:  "NoJobsActive",
 			Message: "No jobs are currently active",
 		})
-	}
-
-	if err := r.Status().Update(ctx, &cronJob); err != nil {
-		log.Error(err, "unable to update CronJob status")
-		return ctrl.Result{}, err
 	}
 
 	if cronJob.Spec.FailedJobsHistoryLimit != nil {
@@ -328,6 +327,8 @@ func (r *CronJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return startTime(a).Compare(startTime(b))
 		})
 
+		log.V(1).Info("TOTAL SUCCESSFUL JOBS", "len(jobs)", len(successfulJobs))
+
 		for i, job := range successfulJobs {
 			if int32(i) >= int32(len(successfulJobs))-*cronJob.Spec.SuccessfulJobsHistoryLimit {
 				break
@@ -348,10 +349,6 @@ func (r *CronJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	missedRun, nextRun, err := getNextSchedule(&cronJob, r.Now())
 	if err != nil {
 		log.Error(err, "unable to calculate CronJob schedule")
-		if refetchErr := r.Get(ctx, req.NamespacedName, &cronJob); refetchErr != nil {
-			log.Error(refetchErr, "Failed to re-fetch CronJob")
-			return ctrl.Result{}, refetchErr
-		}
 
 		meta.SetStatusCondition(&cronJob.Status.Conditions, metav1.Condition{
 			Type:    cronJobTypeDegraded,
@@ -359,9 +356,7 @@ func (r *CronJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			Reason:  "InvalidSchedule",
 			Message: fmt.Sprintf("Failed to parse schedule: %v", err),
 		})
-		if statusUpdateErr := r.Status().Update(ctx, &cronJob); statusUpdateErr != nil {
-			log.Error(statusUpdateErr, "Failed to update CronJob status")
-		}
+
 		// don't return an error; we don't want to requeue until an update fixes the schedule
 		return ctrl.Result{}, nil
 	}
@@ -383,10 +378,6 @@ func (r *CronJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	if isTooLate {
 		log.V(1).Info("missed starting deadline for last run, sleeping until next")
-		if refetchErr := r.Get(ctx, req.NamespacedName, &cronJob); refetchErr != nil {
-			log.Error(refetchErr, "failed to re-fetch CronJob")
-			return ctrl.Result{}, refetchErr
-		}
 
 		meta.SetStatusCondition(&cronJob.Status.Conditions, metav1.Condition{
 			Type:    cronJobTypeDegraded,
@@ -394,9 +385,6 @@ func (r *CronJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			Reason:  "MissedSchedule",
 			Message: fmt.Sprintf("Missed starting deadline for run at %v", missedRun),
 		})
-		if statusUpdateErr := r.Status().Update(ctx, &cronJob); statusUpdateErr != nil {
-			log.Error(statusUpdateErr, "failed to update CronJob status")
-		}
 
 		return scheduledResult, nil
 	}
@@ -437,10 +425,6 @@ func (r *CronJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	if err := r.Create(ctx, job); err != nil {
 		log.Error(err, "unable to create Job for CronJob", "job", job)
-		if refetchErr := r.Get(ctx, req.NamespacedName, &cronJob); refetchErr != nil {
-			log.Error(refetchErr, "failed to re-fetch CronJob")
-			return ctrl.Result{}, refetchErr
-		}
 
 		meta.SetStatusCondition(&cronJob.Status.Conditions, metav1.Condition{
 			Type:    cronJobTypeDegraded,
@@ -448,18 +432,11 @@ func (r *CronJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			Reason:  "JobCreationFailed",
 			Message: fmt.Sprintf("Failed to create job: %v", err),
 		})
-		if statusUpdateErr := r.Status().Update(ctx, &cronJob); statusUpdateErr != nil {
-			log.Error(statusUpdateErr, "failed to update CronJob status")
-		}
+
 		return ctrl.Result{}, err
 	}
 
 	log.V(1).Info("created Job for CronJob run", "job", job)
-
-	if refetchErr := r.Get(ctx, req.NamespacedName, &cronJob); refetchErr != nil {
-		log.Error(refetchErr, "failed to re-fetch CronJob")
-		return ctrl.Result{}, refetchErr
-	}
 
 	meta.SetStatusCondition(&cronJob.Status.Conditions, metav1.Condition{
 		Type:    cronJobTypeProgressing,
@@ -467,9 +444,6 @@ func (r *CronJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		Reason:  "JobCreated",
 		Message: fmt.Sprintf("Created job %s", job.Name),
 	})
-	if statusUpdateErr := r.Status().Update(ctx, &cronJob); statusUpdateErr != nil {
-		log.Error(statusUpdateErr, "failed to update CronJob status")
-	}
 
 	return scheduledResult, nil
 }
