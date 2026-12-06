@@ -8,4 +8,18 @@ layout:
 - go.kubebuilder.io/v4
 projectName: building-cron-job
 repo: tutorial.kubebuilder.io/building-cron-job
+resources:
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: tutorial.kubebuilder.io
+  group: batch
+  kind: CronJob
+  path: tutorial.kubebuilder.io/building-cron-job/api/v1
+  version: v1
+  webhooks:
+    defaulting: true
+    validation: true
+    webhookVersion: v1
 version: "3"
